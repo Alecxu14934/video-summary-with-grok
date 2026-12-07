@@ -1,7 +1,7 @@
 """项目配置。
 
-最常改的是 GROK_MODEL。想少花一点钱时，把下面的模型名改成更便宜的，
-例如 grok-4.3。改完保存即可，不用动其他文件。
+最常改的是 GROK_MODEL。默认用较便宜的 grok-4.3；想要更强的效果，
+可以改成 grok-4.7。改完保存即可，不用动其他文件。
 """
 
 from __future__ import annotations
@@ -11,8 +11,8 @@ from pathlib import Path
 # 项目根目录（本文件所在的文件夹）
 ROOT = Path(__file__).resolve().parent
 
-# Grok 模型名称。默认 grok-4.7。
-GROK_MODEL = "grok-4.7"
+# Grok 模型名称。默认 grok-4.3（便宜）；想要更强可改成 grok-4.7。
+GROK_MODEL = "grok-4.3"
 
 # xAI 的 OpenAI 兼容接口地址
 XAI_BASE_URL = "https://api.x.ai/v1"
