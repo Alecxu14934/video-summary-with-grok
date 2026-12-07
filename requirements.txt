@@ -1,0 +1,14 @@
+# 网页界面
+streamlit>=1.40.0
+
+# 下载各网站的视频字幕和音频（YouTube、B 站等）
+yt-dlp>=2024.12.23
+
+# 没有字幕时，把声音转成文字。比 openai-whisper 更容易安装。
+faster-whisper>=1.1.0
+
+# 调用 Grok。xAI 的接口和 OpenAI 兼容，所以用这个库。
+openai>=1.55.0
+
+# 从 .env 文件读取 XAI_API_KEY
+python-dotenv>=1.0.1

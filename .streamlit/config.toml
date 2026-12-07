@@ -1,0 +1,3 @@
+[browser]
+# 关掉首次启动时询问邮箱的提示，避免程序停在那里等输入。
+gatherUsageStats = false
