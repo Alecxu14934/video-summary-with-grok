@@ -65,7 +65,8 @@ if error_transcript:
 result = st.session_state.get("result")
 if result is not None:
     st.divider()
-    st.markdown(result.markdown)
+    # Markdown 会把单个换行并成一行，行尾加两个空格才能让时间线逐行显示。
+    st.markdown(result.markdown.replace("\n", "  \n"))
     st.download_button(
         label="下载为 Markdown",
         data=result.markdown.encode("utf-8"),
