@@ -72,7 +72,37 @@ _MERGE_USER = """下面是同一支视频分段提取出的时间点。请整理
 {parts}
 """
 
+# 校对提示：让模型逐条对照文字稿，删掉没有依据的内容与时间点。
+_PROOFREAD_USER = """下面有一份根据文字稿生成的摘要，以及原来的文字稿。
+请你逐条对照文字稿复核这份摘要，删掉文字稿里找不到依据的情节、数字、结论和时间点，
+只保留文字稿里能找到依据的部分。不要添加新内容。
+
+输出格式必须和原来一样：
+1. 先写一行「## 整体总结」，再写 3 到 5 句中文概括（只能写文字稿支持的内容）。
+2. 再写一行「## 时间线」。每一行写成「MM:SS 这一时刻讲了什么」；
+   超过 1 小时写成「H:MM:SS」。行首不要加项目符号。
+3. 时间线里的时间必须来自文字稿里已有的时间，不要自己编时间。
+4. 不要写开场白，不要用代码块把全文包起来。
+
+视频标题：{title}
+
+待校对的摘要：
+{summary}
+
+原始文字稿：
+{transcript}
+"""
+
 _TRUNCATION_NOTE = "视频比较长，摘要只覆盖了文字稿的前面一部分，后面的内容没有送去总结。"
+_PROOFREAD_FAIL_NOTE = "摘要校对这一步没有跑成，下面展示的是校对前的摘要，请自行对照文字稿核对。"
+
+# 匹配 MM:SS 或 H:MM:SS（也兼容前面带 [ ] 的字幕写法）
+_TIMESTAMP_RE = re.compile(
+    r"(?<!\d)(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?!\d)"
+)
+_TIMELINE_LINE_RE = re.compile(
+    r"^\s*(?:[-*•]\s*)?(?:\[)?((?:\d{1,2}:)?\d{1,2}:\d{2})(?:\])?\s+(.+?)\s*$"
+)
 
 
 def api_key_configured() -> bool:
@@ -100,7 +130,9 @@ def summarize_transcript(title: str, transcript: str, on_status=None) -> tuple[s
     if len(chunks) == 1:
         _say(on_status, "正在请 Grok 生成中文摘要…")
         summary = _chat(client, _SINGLE_USER.format(title=title, transcript=chunks[0]))
-        return _strip_fences(summary), note
+        draft = _strip_fences(summary)
+        # 单段路径：生成后立刻做校对，避免摘要掺入文字稿没有的细节。
+        return _finalize_with_proofread(client, title, text, draft, note, on_status)
 
     _say(on_status, f"文字稿比较长，分成 {len(chunks)} 段发给 Grok…")
     pieces: list[str] = []
@@ -110,7 +142,9 @@ def summarize_transcript(title: str, transcript: str, on_status=None) -> tuple[s
         pieces.append(piece.strip())
     _say(on_status, "正在合并成完整摘要…")
     summary = _chat(client, _MERGE_USER.format(title=title, parts="\n\n".join(pieces)))
-    return _strip_fences(summary), note
+    draft = _strip_fences(summary)
+    # 多段合并路径：合并后再校对，规则与单段一致。
+    return _finalize_with_proofread(client, title, text, draft, note, on_status)
 
 
 def require_api_key() -> str:
@@ -137,6 +171,104 @@ def split_chunks(text: str, chunk_chars: int) -> list[str]:
     if buf:
         chunks.append("\n".join(buf))
     return chunks or [text]
+
+
+def normalize_timestamp(raw: str) -> int | None:
+    """把 MM:SS / H:MM:SS / [0:00] 等写法统一成总秒数，方便和文字稿比对。"""
+    text = raw.strip().strip("[]()（） \t")
+    match = _TIMESTAMP_RE.fullmatch(text)
+    if match is None:
+        return None
+    hours = int(match.group(1) or 0)
+    minutes = int(match.group(2))
+    seconds = int(match.group(3))
+    if minutes >= 60 or seconds >= 60:
+        return None
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def extract_transcript_timestamp_seconds(transcript: str) -> set[int]:
+    """从文字稿里收集所有已出现的时间点（统一成秒）。"""
+    found: set[int] = set()
+    for match in _TIMESTAMP_RE.finditer(transcript):
+        hours = int(match.group(1) or 0)
+        minutes = int(match.group(2))
+        seconds = int(match.group(3))
+        if minutes >= 60 or seconds >= 60:
+            continue
+        found.add(hours * 3600 + minutes * 60 + seconds)
+    return found
+
+
+def filter_timeline_by_transcript(summary: str, transcript: str) -> str:
+    """程序检查：删掉时间戳在文字稿里找不到的时间线行。"""
+    allowed = extract_transcript_timestamp_seconds(transcript)
+    lines = summary.splitlines()
+    out: list[str] = []
+    in_timeline = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            in_timeline = "时间线" in stripped
+            out.append(line)
+            continue
+        if not in_timeline:
+            out.append(line)
+            continue
+        if not stripped:
+            out.append(line)
+            continue
+        match = _TIMELINE_LINE_RE.match(line)
+        if match is None:
+            # 不是「时间 + 说明」格式的行先保留，避免误伤小节标题之类。
+            out.append(line)
+            continue
+        seconds = normalize_timestamp(match.group(1))
+        if seconds is None or seconds not in allowed:
+            # 文字稿里没有这个时间点，整行丢掉。
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+def _finalize_with_proofread(
+    client,
+    title: str,
+    transcript: str,
+    draft_summary: str,
+    note: str | None,
+    on_status,
+) -> tuple[str, str | None]:
+    """生成摘要后的统一收尾：先让 Grok 校对，再做时间戳程序检查。"""
+    try:
+        proofread = _proofread_with_grok(client, title, transcript, draft_summary, on_status)
+        # 模型校对之后，再用程序把「文字稿里没有的时间戳」那一行删掉。
+        cleaned = filter_timeline_by_transcript(proofread, transcript)
+        if not cleaned.strip():
+            raise VideoSummaryError("校对后的摘要是空的。")
+        return cleaned, note
+    except Exception:
+        # 校对失败时不崩掉整次任务：退回校对前摘要，并在备注里说明。
+        _say(on_status, "校对这一步没有成功，先返回校对前的摘要。")
+        fallback_note = _PROOFREAD_FAIL_NOTE
+        if note:
+            fallback_note = f"{note}；{fallback_note}"
+        return draft_summary, fallback_note
+
+
+def _proofread_with_grok(client, title: str, transcript: str, summary: str, on_status) -> str:
+    """把摘要和原文再发给 Grok，让它删掉没有依据的内容。"""
+    _say(on_status, "正在对照文字稿校对摘要…")
+    raw = _chat(
+        client,
+        _PROOFREAD_USER.format(title=title, summary=summary, transcript=transcript),
+    )
+    cleaned = _strip_fences(raw)
+    if not cleaned:
+        raise VideoSummaryError("Grok 校对没有返回内容。")
+    if "## 整体总结" not in cleaned or "## 时间线" not in cleaned:
+        raise VideoSummaryError("Grok 校对返回的格式不对。")
+    return cleaned
 
 
 def _read_api_key() -> str:
@@ -174,6 +306,7 @@ def _chat(client, user_prompt: str) -> str:
     from openai import APIConnectionError, APIStatusError, APITimeoutError, AuthenticationError, RateLimitError
 
     try:
+        # 保持 temperature=0.3；调到 0 并不能让模型更老实，只会让错误更固定。
         response = client.chat.completions.create(
             model=config.GROK_MODEL,
             temperature=0.3,
